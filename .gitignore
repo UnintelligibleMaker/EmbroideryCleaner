@@ -1,0 +1,21 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE folders
+.idea/
+.vscode/
+
+# Project-specific outputs
+Examples/
+
+# Virtual environment (if any)
+venv/
+.venv/
+env/
+.env/
+
+# OS-specific files
+.DS_Store
+Thumbs.db
