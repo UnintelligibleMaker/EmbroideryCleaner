@@ -64,29 +64,44 @@ class EmbroideryPattern:
 
 
     def sync_colors_with_csv(self, csv_path):
-        """Synchronizes pattern colors with a CSV file."""
+        """
+        Synchronizes pattern colors with a CSV file.
+        
+        The CSV should have columns: 'thread number', 'color' (hex), 'color name'.
+        """
         if not self.pattern or not os.path.exists(csv_path):
             return 0
         
+        corrections = self._read_color_corrections(csv_path)
+        if not corrections:
+            return 0
+
+        self._normalize_stitches_for_sync()
+        num_threads_needed = self._get_num_threads_needed()
+        self._resize_threadlist(num_threads_needed)
+        self._ensure_unique_threads()
+        
+        corrected_count = self._apply_corrections(corrections)
+        self._deduplicate_threads()
+        
+        return corrected_count
+
+    def _read_color_corrections(self, csv_path):
+        """Reads color corrections from a CSV file."""
         corrections = {}
         try:
             import csv
             with open(csv_path, 'r', encoding='utf-8') as f:
-                # Read all lines to handle potential weirdness in header
                 lines = f.readlines()
                 if not lines:
-                    return 0
+                    return corrections
                 
-                # Try to parse header
-                header = [h.strip() for h in lines[0].split(',')]
-                
-                # Map column indices
+                header = [h.strip().lower() for h in lines[0].split(',')]
                 try:
                     num_idx = header.index('thread number')
                     color_idx = header.index('color')
                     name_idx = header.index('color name')
                 except ValueError:
-                    # Fallback to simple indices if header names don't match exactly
                     num_idx, color_idx, name_idx = 0, 1, 2
 
                 for line in lines[1:]:
@@ -101,15 +116,13 @@ class EmbroideryPattern:
                             continue
         except Exception as e:
             logger.error(f"Error reading CSV {csv_path}: {e}")
-            return 0
+        return corrections
 
-        if not corrections:
-            return 0
-
-        # In order to apply these colors, we need to ensure that every 
-        # machine break (STOP or COLOR_CHANGE) corresponds to a new thread entry.
-        # We'll convert non-empty segments separated by STOPs to COLOR_CHANGEs
-        # and discard redundant markers to ensure 1:1 mapping with CSV.
+    def _normalize_stitches_for_sync(self):
+        """
+        Ensures every machine break (STOP or COLOR_CHANGE) corresponds to a new thread entry.
+        Converts non-empty segments separated by STOPs to COLOR_CHANGEs.
+        """
         new_stitches = []
         stitch_count_in_segment = 0
         for x, y, cmd in self.pattern.stitches:
@@ -118,27 +131,23 @@ class EmbroideryPattern:
                 new_stitches.append([x, y, cmd])
             elif cmd in [pyembroidery.STOP, pyembroidery.COLOR_CHANGE]:
                 if stitch_count_in_segment > 0:
-                    # Real break separating stitches.
                     new_stitches.append([x, y, pyembroidery.COLOR_CHANGE])
                     stitch_count_in_segment = 0
                 else:
-                    # Skip empty/redundant breaks to stay in sync with segments.
                     pass
             else:
                 new_stitches.append([x, y, cmd])
         self.pattern.stitches = new_stitches
-        
-        # Now sync thread list length with number of COLOR_CHANGE markers
+        self._last_segment_had_stitches = (stitch_count_in_segment > 0)
+
+    def _get_num_threads_needed(self):
+        """Calculates the number of threads needed based on COLOR_CHANGE markers."""
         num_ccs = sum(1 for s in self.pattern.stitches if s[2] == pyembroidery.COLOR_CHANGE)
-        
-        # If the last segment had stitches, it represents the final thread after the last CC
-        # (or the only thread if no CCs). If the design ended exactly on a CC, 
-        # that CC already created the last slot.
-        num_threads_needed = num_ccs + 1 if stitch_count_in_segment > 0 or not new_stitches else num_ccs
-        if num_threads_needed < 1 and self.pattern.stitches:
-            num_threads_needed = 1
-        
-        # Expand or shrink thread list
+        num_threads_needed = num_ccs + 1 if self._last_segment_had_stitches or not self.pattern.stitches else num_ccs
+        return max(1, num_threads_needed) if self.pattern.stitches else 0
+
+    def _resize_threadlist(self, num_threads_needed):
+        """Expands or shrinks the thread list to match the required number of threads."""
         while len(self.pattern.threadlist) < num_threads_needed:
             if self.pattern.threadlist:
                 last = self.pattern.threadlist[-1]
@@ -152,8 +161,9 @@ class EmbroideryPattern:
                 self.pattern.threadlist.append(pyembroidery.EmbThread())
         if len(self.pattern.threadlist) > num_threads_needed:
             self.pattern.threadlist = self.pattern.threadlist[:num_threads_needed]
-            
-        # Ensure all thread objects are unique to avoid shared reference issues
+
+    def _ensure_unique_threads(self):
+        """Ensures all thread objects in the list are unique instances."""
         unique_threads = []
         for t in self.pattern.threadlist:
             new_t = pyembroidery.EmbThread()
@@ -164,38 +174,35 @@ class EmbroideryPattern:
             new_t.catalog_number = getattr(t, 'catalog_number', None)
             unique_threads.append(new_t)
         self.pattern.threadlist = unique_threads
-        
-        # Apply corrections from CSV
+
+    def _apply_corrections(self, corrections):
+        """Applies color and name corrections to the thread list."""
         corrected_count = 0
         for t_idx, (color, name) in corrections.items():
-            # CSV uses 1-based indexing for "thread number"
             idx = t_idx - 1
             if 0 <= idx < len(self.pattern.threadlist):
                 thread = self.pattern.threadlist[idx]
                 thread.set_hex_color(color)
                 thread.description = name
                 corrected_count += 1
-        
-        # CRITICAL: De-duplicate threads in the list and clear metadata.
-        # This ensures that identical color/description pairs are treated as the same
-        # unique thread by the PES/PEC writer, avoiding "color sprawl" and 
-        # mapping issues where Beige might be pushed to Pink.
-        canonical_threads = {} # (color, description) -> EmbThread
+        return corrected_count
+
+    def _deduplicate_threads(self):
+        """
+        De-duplicates threads in the list and clears metadata.
+        Identical color/description pairs are treated as the same unique thread.
+        """
+        canonical_threads = {}
         new_threadlist = []
         for thread in self.pattern.threadlist:
-            # We use color and description as the identity
             color_val = thread.color & 0xFFFFFF
             desc = thread.description if thread.description else ""
             key = (color_val, desc)
             
-            if key in canonical_threads:
-                canonical_thread = canonical_threads[key]
-            else:
-                # Create a fresh thread object with NO extra metadata
+            if key not in canonical_threads:
                 canonical_thread = pyembroidery.EmbThread()
                 canonical_thread.color = color_val
                 canonical_thread.description = desc
-                # Explicitly clear all other fields that affect EmbThread.__eq__
                 canonical_thread.brand = None
                 canonical_thread.catalog_number = None
                 canonical_thread.details = None
@@ -203,11 +210,8 @@ class EmbroideryPattern:
                 canonical_thread.chart = None
                 canonical_threads[key] = canonical_thread
             
-            new_threadlist.append(canonical_thread)
-            
+            new_threadlist.append(canonical_threads[key])
         self.pattern.threadlist = new_threadlist
-        
-        return corrected_count
 
     def generate_guide(self, guide_path):
         """Generates a text guide listing threads, stitch counts, and colors."""
